@@ -709,7 +709,7 @@ class ImageCrawlerApp:
             self.source_text.config(state=tk.DISABLED)
             
             self.status_label.config(text="正在高亮图片链接...")
-            self.update()
+            self.root.update()
             self.highlight_image_links()
             
             self.status_label.config(text="正在提取图片链接...")
