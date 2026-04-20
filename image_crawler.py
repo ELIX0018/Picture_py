@@ -10,6 +10,17 @@ import tempfile
 import uuid
 import shutil
 import atexit
+import struct
+import ctypes
+from ctypes import wintypes
+
+try:
+    from PIL import Image, ImageTk
+    PIL_AVAILABLE = True
+except ImportError:
+    PIL_AVAILABLE = False
+    Image = None
+    ImageTk = None
 
 class ImageParser(HTMLParser):
     def __init__(self):
@@ -22,6 +33,239 @@ class ImageParser(HTMLParser):
                 if attr in ('src', 'data-src', 'data-original'):
                     if value and value not in self.images:
                         self.images.append(value)
+
+class GDIPlusImageLoader:
+    GdiplusStartupInput = None
+    GdiplusStartup = None
+    GdiplusShutdown = None
+    GdipCreateBitmapFromFile = None
+    GdipCreateBitmapFromStream = None
+    GdipDisposeImage = None
+    GdipGetImageWidth = None
+    GdipGetImageHeight = None
+    GdipCreateHBITMAPFromBitmap = None
+    _initialized = False
+    _token = None
+    
+    @classmethod
+    def _init_gdiplus(cls):
+        if cls._initialized:
+            return True
+        
+        try:
+            gdiplus = ctypes.windll.gdiplus
+            
+            class GdiplusStartupInput(ctypes.Structure):
+                _fields_ = [
+                    ('GdiplusVersion', wintypes.UINT),
+                    ('DebugEventCallback', ctypes.c_void_p),
+                    ('SuppressBackgroundThread', wintypes.BOOL),
+                    ('SuppressExternalCodecs', wintypes.BOOL)
+                ]
+            
+            cls.GdiplusStartupInput = GdiplusStartupInput
+            cls.GdiplusStartup = gdiplus.GdiplusStartup
+            cls.GdiplusStartup.argtypes = [
+                ctypes.POINTER(wintypes.ULONG),
+                ctypes.POINTER(GdiplusStartupInput),
+                ctypes.c_void_p
+            ]
+            
+            cls.GdiplusShutdown = gdiplus.GdiplusShutdown
+            cls.GdiplusShutdown.argtypes = [wintypes.ULONG]
+            
+            cls.GdipCreateBitmapFromFile = gdiplus.GdipCreateBitmapFromFile
+            cls.GdipCreateBitmapFromFile.argtypes = [
+                ctypes.c_wchar_p,
+                ctypes.POINTER(ctypes.c_void_p)
+            ]
+            
+            cls.GdipCreateBitmapFromStream = gdiplus.GdipCreateBitmapFromStream
+            cls.GdipCreateBitmapFromStream.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p)
+            ]
+            
+            cls.GdipDisposeImage = gdiplus.GdipDisposeImage
+            cls.GdipDisposeImage.argtypes = [ctypes.c_void_p]
+            
+            cls.GdipGetImageWidth = gdiplus.GdipGetImageWidth
+            cls.GdipGetImageWidth.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.UINT)]
+            
+            cls.GdipGetImageHeight = gdiplus.GdipGetImageHeight
+            cls.GdipGetImageHeight.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.UINT)]
+            
+            cls.GdipCreateHBITMAPFromBitmap = gdiplus.GdipCreateHBITMAPFromBitmap
+            cls.GdipCreateHBITMAPFromBitmap.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(wintypes.HBITMAP),
+                wintypes.COLORREF
+            ]
+            
+            token = wintypes.ULONG()
+            startup_input = GdiplusStartupInput()
+            startup_input.GdiplusVersion = 1
+            startup_input.DebugEventCallback = None
+            startup_input.SuppressBackgroundThread = False
+            startup_input.SuppressExternalCodecs = False
+            
+            status = cls.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup_input), None)
+            if status == 0:
+                cls._token = token
+                cls._initialized = True
+                return True
+            else:
+                return False
+                
+        except Exception as e:
+            return False
+    
+    @classmethod
+    def shutdown(cls):
+        if cls._initialized and cls._token is not None:
+            try:
+                cls.GdiplusShutdown(cls._token)
+            except:
+                pass
+            cls._initialized = False
+            cls._token = None
+    
+    @classmethod
+    def load_image(cls, file_path):
+        if not cls._init_gdiplus():
+            return None, None, None
+        
+        try:
+            bitmap = ctypes.c_void_p()
+            file_path_w = ctypes.c_wchar_p(file_path)
+            
+            status = cls.GdipCreateBitmapFromFile(file_path_w, ctypes.byref(bitmap))
+            if status != 0 or not bitmap:
+                return None, None, None
+            
+            width = wintypes.UINT()
+            height = wintypes.UINT()
+            cls.GdipGetImageWidth(bitmap, ctypes.byref(width))
+            cls.GdipGetImageHeight(bitmap, ctypes.byref(height))
+            
+            hbitmap = wintypes.HBITMAP()
+            background = wintypes.COLORREF(0xFFFFFF)
+            status = cls.GdipCreateHBITMAPFromBitmap(bitmap, ctypes.byref(hbitmap), background)
+            
+            cls.GdipDisposeImage(bitmap)
+            
+            if status != 0:
+                return None, None, None
+            
+            return hbitmap, width.value, height.value
+            
+        except Exception as e:
+            return None, None, None
+    
+    @classmethod
+    def hbitmap_to_photoimage(cls, hbitmap, width, height):
+        try:
+            class BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [
+                    ('biSize', wintypes.DWORD),
+                    ('biWidth', wintypes.LONG),
+                    ('biHeight', wintypes.LONG),
+                    ('biPlanes', wintypes.WORD),
+                    ('biBitCount', wintypes.WORD),
+                    ('biCompression', wintypes.DWORD),
+                    ('biSizeImage', wintypes.DWORD),
+                    ('biXPelsPerMeter', wintypes.LONG),
+                    ('biYPelsPerMeter', wintypes.LONG),
+                    ('biClrUsed', wintypes.DWORD),
+                    ('biClrImportant', wintypes.DWORD)
+                ]
+            
+            class BITMAPINFO(ctypes.Structure):
+                _fields_ = [
+                    ('bmiHeader', BITMAPINFOHEADER),
+                    ('bmiColors', wintypes.DWORD * 3)
+                ]
+            
+            gdi32 = ctypes.windll.gdi32
+            user32 = ctypes.windll.user32
+            
+            hdc = user32.GetDC(None)
+            
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = width
+            bmi.bmiHeader.biHeight = -height
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = 0
+            
+            image_size = width * height * 4
+            image_buffer = ctypes.create_string_buffer(image_size)
+            
+            result = gdi32.GetDIBits(
+                hdc, hbitmap, 0, height,
+                image_buffer, ctypes.byref(bmi), 0
+            )
+            
+            if result == 0:
+                user32.ReleaseDC(None, hdc)
+                gdi32.DeleteObject(hbitmap)
+                return None
+            
+            ppm_data = f'P6\n{width} {height}\n255\n'.encode()
+            rgb_data = bytearray()
+            for i in range(height):
+                for j in range(width):
+                    idx = (i * width + j) * 4
+                    b = image_buffer[idx]
+                    g = image_buffer[idx + 1]
+                    r = image_buffer[idx + 2]
+                    rgb_data.extend([r, g, b])
+            
+            ppm_data += bytes(rgb_data)
+            
+            temp_ppm = BytesIO(ppm_data)
+            
+            try:
+                if PIL_AVAILABLE:
+                    pil_img = Image.open(temp_ppm)
+                    photo = ImageTk.PhotoImage(pil_img)
+                else:
+                    photo = tk.PhotoImage(data=temp_ppm.getvalue())
+            except:
+                temp_ppm_path = os.path.join(tempfile.gettempdir(), f'temp_{uuid.uuid4()}.ppm')
+                with open(temp_ppm_path, 'wb') as f:
+                    f.write(ppm_data)
+                photo = tk.PhotoImage(file=temp_ppm_path)
+                try:
+                    os.remove(temp_ppm_path)
+                except:
+                    pass
+            
+            user32.ReleaseDC(None, hdc)
+            gdi32.DeleteObject(hbitmap)
+            
+            return photo
+            
+        except Exception as e:
+            try:
+                gdi32 = ctypes.windll.gdi32
+                gdi32.DeleteObject(hbitmap)
+            except:
+                pass
+            return None
+
+def open_with_system_viewer(file_path):
+    try:
+        os.startfile(file_path)
+        return True
+    except:
+        try:
+            import subprocess
+            subprocess.Popen(['start', '', file_path], shell=True)
+            return True
+        except:
+            return False
 
 class ImagePreviewWindow(tk.Toplevel):
     temp_dir = None
@@ -169,41 +413,129 @@ class ImagePreviewWindow(tk.Toplevel):
             self.path_label.config(text="下载失败")
     
     def _load_image_from_file(self, image_data):
-        try:
+        load_success = False
+        error_messages = []
+        
+        if PIL_AVAILABLE:
             try:
-                from PIL import Image, ImageTk
+                self.status_label.config(text="正在使用PIL加载图片...")
+                self.update()
                 self.pil_image = Image.open(BytesIO(image_data))
                 self.photo = ImageTk.PhotoImage(self.pil_image)
                 self.image_width, self.image_height = self.pil_image.size
-                self.status_label.config(text=f"图片尺寸: {self.image_width} x {self.image_height} 像素")
-            except ImportError:
-                try:
-                    self.photo = tk.PhotoImage(file=self.local_file_path)
-                    self.image_width = self.photo.width()
-                    self.image_height = self.photo.height()
-                    self.status_label.config(text=f"图片尺寸: {self.image_width} x {self.image_height} 像素")
-                except:
-                    import base64
-                    b64_data = base64.b64encode(image_data).decode('ascii')
-                    self.photo = tk.PhotoImage(data=b64_data)
-                    self.image_width = self.photo.width()
-                    self.image_height = self.photo.height()
-                    self.status_label.config(text=f"图片尺寸: {self.image_width} x {self.image_height} 像素")
-            
+                load_success = True
+            except Exception as e:
+                error_messages.append(f"PIL加载失败: {str(e)}")
+        
+        if not load_success:
+            try:
+                self.status_label.config(text="正在使用Windows GDI+加载图片...")
+                self.update()
+                hbitmap, width, height = GDIPlusImageLoader.load_image(self.local_file_path)
+                if hbitmap and width and height:
+                    self.photo = GDIPlusImageLoader.hbitmap_to_photoimage(hbitmap, width, height)
+                    if self.photo:
+                        self.image_width = width
+                        self.image_height = height
+                        load_success = True
+                    else:
+                        error_messages.append("GDI+转换失败")
+                else:
+                    error_messages.append("GDI+加载失败")
+            except Exception as e:
+                error_messages.append(f"GDI+加载失败: {str(e)}")
+        
+        if not load_success:
+            try:
+                self.status_label.config(text="正在尝试原生加载...")
+                self.update()
+                self.photo = tk.PhotoImage(file=self.local_file_path)
+                self.image_width = self.photo.width()
+                self.image_height = self.photo.height()
+                load_success = True
+            except Exception as e:
+                error_messages.append(f"原生加载失败: {str(e)}")
+        
+        if not load_success:
+            try:
+                import base64
+                b64_data = base64.b64encode(image_data).decode('ascii')
+                self.photo = tk.PhotoImage(data=b64_data)
+                self.image_width = self.photo.width()
+                self.image_height = self.photo.height()
+                load_success = True
+            except Exception as e:
+                error_messages.append(f"Base64加载失败: {str(e)}")
+        
+        if load_success and self.photo:
             self.canvas.delete("all")
             self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo)
             self.canvas.config(scrollregion=self.canvas.bbox(tk.ALL))
-            
-        except Exception as e:
-            self.status_label.config(text=f"图片加载失败: {str(e)}")
+            self.status_label.config(text=f"图片尺寸: {self.image_width} x {self.image_height} 像素")
+        else:
+            self.status_label.config(text="无法在程序内显示此图片")
             self.canvas.delete("all")
+            
             self.canvas.create_text(
-                self.canvas.winfo_width() // 2 if self.canvas.winfo_width() > 1 else 400,
-                self.canvas.winfo_height() // 2 if self.canvas.winfo_height() > 1 else 250,
-                text=f"无法显示此图片格式\n请安装PIL/Pillow库以支持更多格式\n\n错误: {str(e)}",
+                400, 100,
+                text="无法在程序内显示此图片格式",
                 fill="red",
+                justify=tk.CENTER,
+                font=('Microsoft YaHei UI', 11, 'bold')
+            )
+            
+            self.canvas.create_text(
+                400, 140,
+                text="支持的加载方式已全部尝试",
+                fill="orange",
                 justify=tk.CENTER
             )
+            
+            self.canvas.create_text(
+                400, 200,
+                text="解决方案：",
+                fill="blue",
+                justify=tk.CENTER,
+                font=('Microsoft YaHei UI', 10, 'bold')
+            )
+            
+            self.canvas.create_text(
+                400, 240,
+                text="1. 点击下方按钮使用系统默认图片查看器打开",
+                fill="black",
+                justify=tk.CENTER
+            )
+            
+            self.canvas.create_text(
+                400, 270,
+                text="2. 或安装PIL/Pillow库以支持更多格式:\n   py -m pip install Pillow",
+                fill="black",
+                justify=tk.CENTER
+            )
+            
+            btn_y = 320
+            self.open_viewer_btn = ttk.Button(self.canvas_frame, text="使用系统图片查看器打开", 
+                                               command=self._open_with_system_viewer)
+            self.canvas.create_window(400, btn_y, window=self.open_viewer_btn)
+            
+            if error_messages:
+                error_text = "\n".join(error_messages[:3])
+                self.canvas.create_text(
+                    400, 380,
+                    text=f"详细错误信息:\n{error_text}",
+                    fill="gray",
+                    justify=tk.CENTER,
+                    font=('Consolas', 8)
+                )
+    
+    def _open_with_system_viewer(self):
+        if self.local_file_path and os.path.exists(self.local_file_path):
+            if open_with_system_viewer(self.local_file_path):
+                self.status_label.config(text="已使用系统图片查看器打开")
+            else:
+                messagebox.showerror("错误", "无法打开系统图片查看器")
+        else:
+            messagebox.showwarning("提示", "图片文件不存在")
     
     def on_close(self):
         if self.local_file_path and os.path.exists(self.local_file_path):
@@ -437,6 +769,7 @@ class ImageCrawlerApp:
         self.base_url = ""
 
 def cleanup():
+    GDIPlusImageLoader.shutdown()
     ImagePreviewWindow.cleanup_temp_dir()
 
 def main():
