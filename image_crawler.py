@@ -5,6 +5,11 @@ from urllib.parse import urljoin, urlparse
 from html.parser import HTMLParser
 from io import BytesIO
 import re
+import os
+import tempfile
+import uuid
+import shutil
+import atexit
 
 class ImageParser(HTMLParser):
     def __init__(self):
@@ -19,6 +24,14 @@ class ImageParser(HTMLParser):
                         self.images.append(value)
 
 class ImagePreviewWindow(tk.Toplevel):
+    temp_dir = None
+    
+    @classmethod
+    def get_temp_dir(cls):
+        if cls.temp_dir is None:
+            cls.temp_dir = tempfile.mkdtemp(prefix="img_crawler_")
+        return cls.temp_dir
+    
     def __init__(self, parent, image_url, base_url):
         super().__init__(parent)
         self.title("图片预览")
@@ -28,15 +41,36 @@ class ImagePreviewWindow(tk.Toplevel):
         self.image_url = image_url
         self.base_url = base_url
         self.full_url = self.get_full_url()
+        self.local_file_path = None
+        self.photo = None
+        self.pil_image = None
+        
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
         
         self.create_widgets()
-        self.load_image()
+        self.download_and_show_image()
         
     def get_full_url(self):
         parsed = urlparse(self.image_url)
         if parsed.scheme:
             return self.image_url
         return urljoin(self.base_url, self.image_url)
+    
+    def get_file_extension(self):
+        parsed = urlparse(self.full_url)
+        path = parsed.path.lower()
+        if path.endswith('.png'):
+            return '.png'
+        elif path.endswith('.jpg') or path.endswith('.jpeg'):
+            return '.jpg'
+        elif path.endswith('.gif'):
+            return '.gif'
+        elif path.endswith('.bmp'):
+            return '.bmp'
+        elif path.endswith('.webp'):
+            return '.webp'
+        else:
+            return '.tmp'
     
     def create_widgets(self):
         self.info_frame = ttk.Frame(self, padding=10)
@@ -45,6 +79,10 @@ class ImagePreviewWindow(tk.Toplevel):
         ttk.Label(self.info_frame, text="图片URL:").pack(anchor=tk.W)
         self.url_label = ttk.Label(self.info_frame, text=self.full_url, wraplength=750, foreground="blue")
         self.url_label.pack(anchor=tk.W)
+        
+        ttk.Label(self.info_frame, text="本地路径:").pack(anchor=tk.W, pady=(5, 0))
+        self.path_label = ttk.Label(self.info_frame, text="准备下载...", wraplength=750, foreground="green")
+        self.path_label.pack(anchor=tk.W)
         
         self.canvas_frame = ttk.Frame(self)
         self.canvas_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
@@ -63,64 +101,145 @@ class ImagePreviewWindow(tk.Toplevel):
         self.scroll_y.config(command=self.canvas.yview)
         self.scroll_x.config(command=self.canvas.xview)
         
-        self.status_label = ttk.Label(self, text="正在加载图片...", padding=10)
+        self.status_label = ttk.Label(self, text="正在下载图片...", padding=10)
         self.status_label.pack(fill=tk.X)
         
         button_frame = ttk.Frame(self, padding=10)
         button_frame.pack(fill=tk.X)
         
         ttk.Button(button_frame, text="复制图片URL", command=self.copy_url).pack(side=tk.LEFT, padx=5)
+        ttk.Button(button_frame, text="打开图片所在文件夹", command=self.open_folder).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="在浏览器中打开", command=self.open_in_browser).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text="关闭", command=self.destroy).pack(side=tk.RIGHT, padx=5)
+        ttk.Button(button_frame, text="关闭", command=self.on_close).pack(side=tk.RIGHT, padx=5)
     
-    def load_image(self):
-        try:
-            self.after(100, self._do_load)
-        except Exception as e:
-            self.status_label.config(text=f"加载失败: {str(e)}")
+    def download_and_show_image(self):
+        self.after(100, self._do_download)
     
-    def _do_load(self):
+    def _do_download(self):
         try:
+            self.status_label.config(text="正在连接服务器...")
+            self.update()
+            
             headers = {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+                'Accept': 'image/webp,image/apng,image/*,*/*;q=0.8',
+                'Referer': self.base_url
             }
             req = request.Request(self.full_url, headers=headers)
-            with request.urlopen(req, timeout=30) as response:
+            
+            self.status_label.config(text="正在下载图片...")
+            self.update()
+            
+            with request.urlopen(req, timeout=60) as response:
                 image_data = response.read()
             
-            self.photo = None
+            temp_dir = self.get_temp_dir()
+            file_ext = self.get_file_extension()
+            unique_name = str(uuid.uuid4()) + file_ext
+            self.local_file_path = os.path.join(temp_dir, unique_name)
             
+            with open(self.local_file_path, 'wb') as f:
+                f.write(image_data)
+            
+            self.path_label.config(text=self.local_file_path)
+            file_size = len(image_data)
+            if file_size < 1024:
+                size_text = f"{file_size} 字节"
+            elif file_size < 1024 * 1024:
+                size_text = f"{file_size / 1024:.1f} KB"
+            else:
+                size_text = f"{file_size / (1024 * 1024):.1f} MB"
+            
+            self.status_label.config(text=f"已下载: {size_text}，正在加载图片...")
+            self.update()
+            
+            self._load_image_from_file(image_data)
+            
+        except error.HTTPError as e:
+            error_msg = f"HTTP错误: {e.code} - {e.reason}"
+            self.status_label.config(text=error_msg)
+            self.path_label.config(text="下载失败")
+        except error.URLError as e:
+            error_msg = f"网络错误: {str(e.reason)}"
+            self.status_label.config(text=error_msg)
+            self.path_label.config(text="下载失败")
+        except Exception as e:
+            error_msg = f"下载失败: {str(e)}"
+            self.status_label.config(text=error_msg)
+            self.path_label.config(text="下载失败")
+    
+    def _load_image_from_file(self, image_data):
+        try:
             try:
                 from PIL import Image, ImageTk
-                image = Image.open(BytesIO(image_data))
-                self.photo = ImageTk.PhotoImage(image)
-                self.image_width, self.image_height = image.size
+                self.pil_image = Image.open(BytesIO(image_data))
+                self.photo = ImageTk.PhotoImage(self.pil_image)
+                self.image_width, self.image_height = self.pil_image.size
+                self.status_label.config(text=f"图片尺寸: {self.image_width} x {self.image_height} 像素")
             except ImportError:
-                self.photo = tk.PhotoImage(data=image_data)
-                self.image_width = self.photo.width()
-                self.image_height = self.photo.height()
+                try:
+                    self.photo = tk.PhotoImage(file=self.local_file_path)
+                    self.image_width = self.photo.width()
+                    self.image_height = self.photo.height()
+                    self.status_label.config(text=f"图片尺寸: {self.image_width} x {self.image_height} 像素")
+                except:
+                    import base64
+                    b64_data = base64.b64encode(image_data).decode('ascii')
+                    self.photo = tk.PhotoImage(data=b64_data)
+                    self.image_width = self.photo.width()
+                    self.image_height = self.photo.height()
+                    self.status_label.config(text=f"图片尺寸: {self.image_width} x {self.image_height} 像素")
             
             self.canvas.delete("all")
             self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo)
             self.canvas.config(scrollregion=self.canvas.bbox(tk.ALL))
             
-            self.status_label.config(text=f"图片尺寸: {self.image_width} x {self.image_height} 像素")
-            
-        except error.HTTPError as e:
-            self.status_label.config(text=f"HTTP错误: {e.code} - {e.reason}")
-        except error.URLError as e:
-            self.status_label.config(text=f"URL错误: {str(e.reason)}")
         except Exception as e:
-            self.status_label.config(text=f"加载失败: {str(e)}")
+            self.status_label.config(text=f"图片加载失败: {str(e)}")
+            self.canvas.delete("all")
+            self.canvas.create_text(
+                self.canvas.winfo_width() // 2 if self.canvas.winfo_width() > 1 else 400,
+                self.canvas.winfo_height() // 2 if self.canvas.winfo_height() > 1 else 250,
+                text=f"无法显示此图片格式\n请安装PIL/Pillow库以支持更多格式\n\n错误: {str(e)}",
+                fill="red",
+                justify=tk.CENTER
+            )
+    
+    def on_close(self):
+        if self.local_file_path and os.path.exists(self.local_file_path):
+            try:
+                os.remove(self.local_file_path)
+            except:
+                pass
+        
+        self.photo = None
+        self.pil_image = None
+        self.destroy()
     
     def copy_url(self):
         self.clipboard_clear()
         self.clipboard_append(self.full_url)
         messagebox.showinfo("提示", "图片URL已复制到剪贴板")
     
+    def open_folder(self):
+        if self.local_file_path and os.path.exists(self.local_file_path):
+            import subprocess
+            folder_path = os.path.dirname(self.local_file_path)
+            subprocess.Popen(f'explorer /select,"{self.local_file_path}"')
+        else:
+            messagebox.showwarning("提示", "图片文件不存在")
+    
     def open_in_browser(self):
         import webbrowser
         webbrowser.open(self.full_url)
+    
+    @classmethod
+    def cleanup_temp_dir(cls):
+        if cls.temp_dir and os.path.exists(cls.temp_dir):
+            try:
+                shutil.rmtree(cls.temp_dir)
+            except:
+                pass
 
 class ImageCrawlerApp:
     def __init__(self, root):
@@ -317,7 +436,11 @@ class ImageCrawlerApp:
         self.images = []
         self.base_url = ""
 
+def cleanup():
+    ImagePreviewWindow.cleanup_temp_dir()
+
 def main():
+    atexit.register(cleanup)
     root = tk.Tk()
     app = ImageCrawlerApp(root)
     root.mainloop()
