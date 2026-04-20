@@ -622,6 +622,10 @@ class ImageCrawlerApp:
         )
         self.source_text.pack(fill=tk.BOTH, expand=True)
         
+        self.source_text.tag_configure('img_tag', foreground='red', background='#FFF0F0', font=('Consolas', 9, 'bold'))
+        self.source_text.tag_configure('img_url', foreground='blue', background='#F0F8FF', font=('Consolas', 9, 'underline'))
+        self.source_text.tag_configure('img_attr', foreground='darkgreen', background='#F0FFF0', font=('Consolas', 9, 'bold'))
+        
         result_frame = ttk.LabelFrame(main_frame, text="提取的图片链接 (共 0 张)", padding=10)
         result_frame.pack(fill=tk.BOTH, expand=True, pady=5)
         self.result_frame = result_frame
@@ -704,6 +708,10 @@ class ImageCrawlerApp:
             self.source_text.insert(tk.END, html_text)
             self.source_text.config(state=tk.DISABLED)
             
+            self.status_label.config(text="正在高亮图片链接...")
+            self.update()
+            self.highlight_image_links()
+            
             self.status_label.config(text="正在提取图片链接...")
             self.images = []
             
@@ -753,6 +761,48 @@ class ImageCrawlerApp:
             item = self.tree.item(selected_item[0])
             img_url = item['values'][1]
             ImagePreviewWindow(self.root, img_url, self.base_url)
+    
+    def highlight_image_links(self):
+        self.source_text.tag_remove('img_tag', '1.0', tk.END)
+        self.source_text.tag_remove('img_url', '1.0', tk.END)
+        self.source_text.tag_remove('img_attr', '1.0', tk.END)
+        
+        img_pattern = re.compile(r'<img[^>]*>', re.IGNORECASE)
+        content = self.source_text.get('1.0', tk.END)
+        
+        for match in img_pattern.finditer(content):
+            tag_start = match.start()
+            tag_end = match.end()
+            img_tag = match.group()
+            
+            start_pos = self._index_to_position(tag_start)
+            end_pos = self._index_to_position(tag_end)
+            
+            self.source_text.tag_add('img_tag', start_pos, end_pos)
+            
+            src_pattern = re.compile(r'(src|data-src|data-original)\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
+            for src_match in src_pattern.finditer(img_tag):
+                attr_name = src_match.group(1)
+                attr_value = src_match.group(2)
+                
+                attr_start = tag_start + src_match.start(1)
+                attr_end = tag_start + src_match.end(1)
+                attr_start_pos = self._index_to_position(attr_start)
+                attr_end_pos = self._index_to_position(attr_end)
+                self.source_text.tag_add('img_attr', attr_start_pos, attr_end_pos)
+                
+                url_start = tag_start + src_match.start(2)
+                url_end = tag_start + src_match.end(2)
+                url_start_pos = self._index_to_position(url_start)
+                url_end_pos = self._index_to_position(url_end)
+                self.source_text.tag_add('img_url', url_start_pos, url_end_pos)
+    
+    def _index_to_position(self, char_index):
+        content = self.source_text.get('1.0', tk.END)
+        lines = content[:char_index].split('\n')
+        line_num = len(lines)
+        col_num = len(lines[-1])
+        return f"{line_num}.{col_num}"
     
     def clear_all(self):
         self.url_entry.delete(0, tk.END)
